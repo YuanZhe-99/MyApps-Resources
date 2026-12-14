@@ -69,8 +69,30 @@ int? bangumiId(String? url) {
   );
 }
 
+/// Purpose: Derive a readable show title from a fansub release filename when an archived subject is absent from `/subjects`.
+/// Inputs: Raw release title.
+/// Returns: Trimmed display title without leading subgroup or trailing episode/codec brackets.
+/// Side effects: None.
+/// Notes: Falls back to the raw title when cleaning would leave an empty string.
+String _cleanSampleTitle(String title) {
+  var t = title.trim();
+  // Strip leading subgroup tag like `[桜都字幕组]` or `【SweetSub】`.
+  t = t.replaceFirst(RegExp(r'^(?:\[[^\]]+\]|【[^】]+】)\s*'), '');
+  // Strip trailing bracketed episode/resolution/language tags and ` - 14 ...`.
+  t = t.replaceFirst(
+    RegExp(
+      r'(?:\s*-\s*\d{1,4}(?:\.\d+)?\b.*|\s*[\[【]\d{1,4}(?:\.\d+)?[\]】].*)$',
+    ),
+    '',
+  );
+  // Strip any remaining trailing bracket groups like `[1080P][WebRip]`.
+  t = t.replaceFirst(RegExp(r'(?:\s*(?:\[[^\]]+\]|【[^】]+】))+$'), '').trim();
+  return t.isEmpty ? title.trim() : t;
+}
+
 class GardenClient implements ResourceAdapter {
   final http.Client client;
+  List<Json>? _subjectsCache;
 
   /// Purpose: Create a dedicated Anime Garden session.
   /// Inputs: Optional test transport.
@@ -85,7 +107,18 @@ class GardenClient implements ResourceAdapter {
   /// Side effects: Closes HTTP transport.
   /// Notes: Includes injected clients.
   @override
-  void close() => client.close();
+  void close() {
+    _subjectsCache = null;
+    client.close();
+  }
+
+  /// Purpose: Return cached active catalog subjects for this session.
+  /// Inputs: None.
+  /// Returns: Active subject list.
+  /// Side effects: At most one HTTPS GET to `/subjects` per session.
+  /// Notes: Reused across repeated interactive searches.
+  Future<List<Json>> _cachedSubjects() async =>
+      _subjectsCache ??= await subjects();
 
   /// Purpose: Recognize linked Bangumi subjects.
   /// Inputs: Metadata URLs.
@@ -103,7 +136,7 @@ class GardenClient implements ResourceAdapter {
   /// Notes: Search-derived matches always require confirmation.
   @override
   Future<List<Subject>> match(Iterable<String> names, DateTime? air) async {
-    final ranked = matchSubjects(await subjects(), names, air);
+    final ranked = matchSubjects(await _cachedSubjects(), names, air);
     if (ranked.isNotEmpty) return ranked;
     final found = <String, Subject>{};
     for (final alias
@@ -127,6 +160,109 @@ class GardenClient implements ResourceAdapter {
       if (found.isNotEmpty) break;
     }
     return found.values.toList();
+  }
+
+  /// Purpose: Search Anime Garden subjects and live releases for manual matching.
+  /// Inputs: User-entered query text.
+  /// Returns: Keyword-search summary followed by ranked subject entries from Anime Garden.
+  /// Side effects: Reads `/subjects` (cached) and `/resources?search=...`.
+  /// Notes: Never queries external metadata databases. Includes archived subjects found in releases.
+  @override
+  Future<List<ResourceMatch>> search(String query) async {
+    final q = query.trim();
+    if (q.isEmpty) return [];
+    final catalogFuture = _cachedSubjects().catchError((_) => <Json>[]);
+    final resourcesFuture = _get('/resources', {
+      'search': q,
+      'page': '1',
+      'pageSize': '100',
+    });
+    final catalog = await catalogFuture;
+    final body = await resourcesFuture;
+    final rows = (body['resources'] as List? ?? const [])
+        .whereType<Json>()
+        .where((r) => r['title'] is String)
+        .toList();
+
+    final byCatalogId = <int, Json>{};
+    for (final row in catalog) {
+      if (row['id'] is int) byCatalogId[row['id'] as int] = row;
+    }
+
+    final bySubject = <int, List<Json>>{};
+    Json? newestUntagged;
+    for (final row in rows) {
+      final sid = row['subjectId'];
+      if (sid is int) {
+        (bySubject[sid] ??= []).add(row);
+      } else {
+        newestUntagged ??= row;
+      }
+    }
+
+    final qKey = _key(q);
+    final matchedIds = <int>{...bySubject.keys};
+    for (final row in catalog) {
+      final id = row['id'];
+      final name = row['name'];
+      if (id is! int || name is! String) continue;
+      final search = row['search'];
+      final include = search is Map ? search['include'] : null;
+      final names = [
+        name,
+        if (include is List) ...include.whereType<String>(),
+      ].map(_key);
+      if (qKey.isNotEmpty &&
+          names.any(
+            (n) => n.contains(qKey) || (n.length >= 2 && qKey.contains(n)),
+          )) {
+        matchedIds.add(id);
+      }
+    }
+
+    String shortDate(Object? raw) {
+      final s = '${raw ?? ''}';
+      return s.length >= 10 ? s.substring(0, 10) : '';
+    }
+
+    final subjectsOut = <ResourceMatch>[];
+    for (final id in matchedIds) {
+      final meta = byCatalogId[id];
+      final hits = bySubject[id] ?? const [];
+      final firstHit = hits.isEmpty ? null : hits.first;
+      final sampleTitle = firstHit?['title'] as String? ?? '';
+      final name =
+          (meta?['name'] as String?) ??
+          (sampleTitle.isNotEmpty ? _cleanSampleTitle(sampleTitle) : 'ID $id');
+      subjectsOut.add((
+        binding: '$id',
+        name: name,
+        date: shortDate(meta?['activedAt'] ?? firstHit?['createdAt']),
+        count: hits.length,
+        sample: sampleTitle,
+        isKeyword: false,
+      ));
+    }
+    subjectsOut.sort((a, b) {
+      final cmp = b.count.compareTo(a.count);
+      if (cmp != 0) return cmp;
+      return b.date.compareTo(a.date);
+    });
+
+    final out = <ResourceMatch>[];
+    if (rows.isNotEmpty) {
+      final newest = newestUntagged ?? rows.first;
+      out.add((
+        binding: q,
+        name: q,
+        date: shortDate(newest['createdAt']),
+        count: rows.length,
+        sample: newest['title'] as String? ?? '',
+        isKeyword: true,
+      ));
+    }
+    out.addAll(subjectsOut);
+    return out;
   }
 
   /// Purpose: Restrict navigation to recognized release pages.
@@ -153,6 +289,17 @@ class GardenClient implements ResourceAdapter {
         }.contains(u.host)
         ? u
         : null;
+  }
+
+  /// Purpose: Resolve the canonical magnet URI for Phase 2 download engines.
+  /// Inputs: Normalized live or cached release.
+  /// Returns: Magnet target when a validated BTIH infoHash exists, else null.
+  /// Side effects: None.
+  /// Notes: Never embeds private tracker query strings.
+  @override
+  ResourceTarget? downloadTarget(Release row) {
+    final uri = row.magnetUri;
+    return uri == null ? null : (kind: ResourceTargetKind.magnet, uri: uri);
   }
 
   /// Purpose: Read and validate one API response.
@@ -223,7 +370,8 @@ class GardenClient implements ResourceAdapter {
               href: '${row['href'] ?? ''}',
               createdAt: '${row['createdAt'] ?? ''}',
               size: int.tryParse('${row['size']}') ?? 0,
-              infoHash: '${row['magnet'] ?? row['infoHash']}',
+              infoHash:
+                  '${row['magnet'] ?? row['infoHash'] ?? (row['provider'] == 'ani' ? row['providerId'] : '')}',
               team: switch (row['team']) {
                 {'name': String name} => name,
                 String name => name,

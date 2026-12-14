@@ -1,7 +1,37 @@
 typedef Json = Map<String, dynamic>;
 typedef Subject = ({String id, String name, String date, int score});
+typedef ResourceMatch = ({
+  String binding,
+  String name,
+  String date,
+  int count,
+  String sample,
+  bool isKeyword,
+});
 typedef ResourcePage = ({List<Release> items, String? next});
 typedef Source = ({String name, ResourceAdapter Function() create});
+
+/// Transport kind exposed by a release for Phase 2 download or playback engines.
+enum ResourceTargetKind {
+  /// Public web detail page opened externally.
+  webPage,
+
+  /// Canonical BitTorrent magnet URI (BEP-9) for download engines such as aria2.
+  magnet,
+
+  /// Direct HTTP(S) media stream or file address for future HTTP sources.
+  httpMedia,
+}
+
+/// Validated non-web transport target resolved by a [ResourceAdapter].
+typedef ResourceTarget = ({ResourceTargetKind kind, Uri uri});
+
+typedef ParsedEpisode = ({
+  int start,
+  int end,
+  int? season,
+  bool seasonRelative,
+});
 
 abstract interface class ResourceAdapter {
   /// Purpose: Translate trusted metadata links to a provider binding.
@@ -18,6 +48,13 @@ abstract interface class ResourceAdapter {
   /// Notes: Only unique scores of 100 qualify for automatic selection.
   Future<List<Subject>> match(Iterable<String> names, DateTime? air);
 
+  /// Purpose: Search the active resource provider for interactive manual binding.
+  /// Inputs: User-entered query text.
+  /// Returns: Provider-specific subjects and keyword-search summaries.
+  /// Side effects: Provider lookup.
+  /// Notes: Searches only this resource adapter, independent of metadata databases.
+  Future<List<ResourceMatch>> search(String query);
+
   /// Purpose: Retrieve a page using provider-defined identifiers.
   /// Inputs: Binding and optional cursor.
   /// Returns: Normalized rows and next public cursor.
@@ -31,6 +68,13 @@ abstract interface class ResourceAdapter {
   /// Side effects: None.
   /// Notes: Revalidate cached links.
   Uri? pageLink(Release row);
+
+  /// Purpose: Resolve the Phase 2 download or direct media target for a release.
+  /// Inputs: Live or restored release row.
+  /// Returns: Validated magnet or HTTP media target, or null when only web browsing exists.
+  /// Side effects: None.
+  /// Notes: Separate from `pageLink` so Phase 2 download/playback engines consume magnets or media directly.
+  ResourceTarget? downloadTarget(Release row);
 
   /// Purpose: Release provider resources.
   /// Inputs: None.
@@ -64,6 +108,7 @@ String? _hash(String input) {
 
 class Release {
   final String title, provider, team, href, createdAt, providerId, episode;
+  final String sourceBinding;
   final int size;
   final String? hash;
 
@@ -80,6 +125,7 @@ class Release {
     this.href = '',
     this.createdAt = '',
     this.episode = '',
+    this.sourceBinding = '',
     this.size = 0,
     String? infoHash,
   }) : hash = _hash(infoHash ?? '');
@@ -98,7 +144,26 @@ class Release {
       size = int.tryParse('${row['size']}') ?? 0,
       hash = _hash('${row['hash']}'),
       team = '${row['team'] ?? '-'}',
-      episode = '${row['episode'] ?? ''}';
+      episode = '${row['episode'] ?? ''}',
+      sourceBinding = '${row['sourceBinding'] ?? ''}';
+
+  /// Purpose: Return a copy tagged with the binding that produced this release.
+  /// Inputs: Opaque provider binding ID.
+  /// Returns: Tagged `Release`.
+  /// Side effects: None.
+  /// Notes: Used when merging multiple bindings with independent offsets.
+  Release withSourceBinding(String binding) => Release.normalized(
+    title: title,
+    provider: provider,
+    providerId: providerId,
+    team: team,
+    href: href,
+    createdAt: createdAt,
+    episode: episode,
+    sourceBinding: binding,
+    size: size,
+    infoHash: hash,
+  );
 
   /// Purpose: Validate external navigation targets.
   /// Inputs: Resource URL.
@@ -117,6 +182,14 @@ class Release {
     return u;
   }
 
+  /// Purpose: Construct a canonical tracker-free magnet URI from the validated infoHash.
+  /// Inputs: None.
+  /// Returns: BEP-9 magnet URI or null when no valid 40-char hex infoHash exists.
+  /// Side effects: None.
+  /// Notes: Works identically on live and cached rows without persisting raw tracker tokens.
+  Uri? get magnetUri =>
+      hash == null ? null : Uri.parse('magnet:?xt=urn:btih:$hash');
+
   /// Purpose: Serialize the cache allowlist.
   /// Inputs: None.
   /// Returns: JSON metadata.
@@ -131,6 +204,7 @@ class Release {
     'episode': episode,
     'size': size,
     'hash': hash,
+    if (sourceBinding.isNotEmpty) 'sourceBinding': sourceBinding,
     if (link != null) 'href': href,
   };
 
@@ -154,21 +228,69 @@ class Release {
     ];
   }
 
-  /// Purpose: Map explicit numbers to canonical episode IDs.
-  /// Inputs: Inclusive limits, confirmed offset and optional season.
-  /// Returns: Episode IDs, zero for extras, -1 for review or empty for promos.
+  static final _promoPattern = RegExp(r'\b(?:NCOP|NCED|PV)\d*\b');
+  static final _extraPattern = RegExp(r'\b(?:OVA|OAD|SP)\d*\b');
+  static final _seasonPattern = RegExp(r'\bS(\d{1,2})(?=E|\b)');
+  static final _seasonEpisodePattern = RegExp(r'\bS(\d{1,2})E\d');
+  static final _cjkSeasonPattern = RegExp(r'第\s*([一二三四五六七八九十\d]+)\s*[季期部]');
+  static final _englishSeasonPatterns = [
+    RegExp(r'\bSEASON\s*(\d{1,2})\b'),
+    RegExp(r'\b(\d{1,2})(?:ST|ND|RD|TH)\s+SEASON\b'),
+  ];
+  static final _wordSeasonPattern = RegExp(
+    r'\b(SECOND|THIRD|FOURTH|FIFTH|SIXTH)\s+SEASON\b',
+  );
+  static const _wordSeasonOrdinals = {
+    'SECOND': 2,
+    'THIRD': 3,
+    'FOURTH': 4,
+    'FIFTH': 5,
+    'SIXTH': 6,
+  };
+  static final _episodePattern = RegExp(
+    r'(?:S\d{1,2}E|\bEP?\s*|第\s*|[\[【]\s*|\s-\s+)(\d{1,4}(?:\.\d+)?)(?:\s*[-~～–]\s*(\d{1,4}(?:\.\d+)?))?(?:V\d+)?(?:END|完)?(?=\s|[\]】話话集]|$)',
+  );
+
+  /// Purpose: Parse an explicit season marker from an uppercased release title.
+  /// Inputs: Uppercased title string.
+  /// Returns: Season ordinal (`1..99`) or null when unmarked.
   /// Side effects: None.
-  /// Notes: Missing episodes never shift subsequent numbers.
-  List<int> mapEpisodes(int start, int? end, {int offset = 0, int? season}) {
+  /// Notes: Understands `S02`, `S02E..`, `第二季`, `第2期`, `Season 2`, `2nd Season` and `Second Season`.
+  static int? _extractSeason(String t) {
+    final s = _seasonPattern.firstMatch(t);
+    if (s != null) return int.tryParse(s[1]!);
+    final cjk = _cjkSeasonPattern.firstMatch(t);
+    if (cjk != null) {
+      final raw = cjk[1]!;
+      final arabic = int.tryParse(raw);
+      if (arabic != null) return arabic;
+      const digits = '一二三四五六七八九';
+      if (raw == '十') return 10;
+      if (raw.length == 1) {
+        final idx = digits.indexOf(raw);
+        if (idx >= 0) return idx + 1;
+      }
+    }
+    for (final p in _englishSeasonPatterns) {
+      final m = p.firstMatch(t);
+      if (m != null) return int.tryParse(m[1]!);
+    }
+    final word = _wordSeasonPattern.firstMatch(t);
+    if (word != null) return _wordSeasonOrdinals[word[1]!];
+    return null;
+  }
+
+  /// Purpose: Extract raw episode bounds and season hints without applying an offset.
+  /// Inputs: None.
+  /// Returns: Parsed range and season flags, or null for promos, extras or ambiguous titles.
+  /// Side effects: None.
+  /// Notes: Recognizes both `SxxExx` and explicit CJK/English season phrases in the release title.
+  ParsedEpisode? parseEpisode() {
     final t = title.toUpperCase();
-    if (RegExp(r'\b(?:NCOP|NCED|PV)\d*\b').hasMatch(t)) return [];
-    if (RegExp(r'\b(?:OVA|OAD|SP)\d*\b').hasMatch(t)) return [0];
-    final s = RegExp(r'\bS(\d{1,2})(?=E|\b)').firstMatch(t);
-    if (s != null && int.parse(s[1]!) != season) return [-1];
-    final pattern = RegExp(
-      r'(?:S\d{1,2}E|\bEP?\s*|第\s*|[\[【]\s*|\s-\s+)(\d{1,4}(?:\.\d+)?)(?:\s*[-~～–]\s*(\d{1,4}(?:\.\d+)?))?(?:V\d+)?(?:END|完)?(?=\s|[\]】話话集]|$)',
-    );
-    final matches = pattern
+    if (_promoPattern.hasMatch(t) || _extraPattern.hasMatch(t)) return null;
+    final parsedSeason = _extractSeason(t);
+    final seasonRelative = _seasonEpisodePattern.hasMatch(t);
+    final matches = _episodePattern
         .allMatches(t)
         .where(
           (m) =>
@@ -176,18 +298,102 @@ class Release {
               !RegExp(r'^(19|20)\d\d$').hasMatch(m[1]!),
         )
         .toList();
-    if (episode.isEmpty && matches.length != 1) return [-1];
+    if (episode.isEmpty && matches.length != 1) return null;
     final a = int.tryParse(episode.isEmpty ? matches.single[1]! : episode);
     final b = episode.isEmpty && matches.single[2] != null
         ? int.tryParse(matches.single[2]!)
         : a;
-    if (a == null ||
-        b == null ||
-        b < a ||
-        b - a > 1000 ||
-        a + offset < start ||
-        (end != null && b + offset > end))
-      return [-1];
-    return [for (var i = a; i <= b; i++) i + offset];
+    if (a == null || b == null || b < a || b - a > 1000) return null;
+    return (
+      start: a,
+      end: b,
+      season: parsedSeason,
+      seasonRelative: seasonRelative,
+    );
   }
+
+  /// Purpose: Map explicit numbers to canonical episode IDs.
+  /// Inputs: Inclusive limits, confirmed offset and optional season.
+  /// Returns: Episode IDs, zero for extras, -1 for review or empty for promos.
+  /// Side effects: None.
+  /// Notes: Missing episodes never shift subsequent numbers. Explicit `SxxExx` releases always stay season-relative; titles carrying matching `第二季`/`Season 2` phrases fall back to 1:1 only when applying the continuous offset would fall out of range.
+  List<int> mapEpisodes(int start, int? end, {int offset = 0, int? season}) {
+    final t = title.toUpperCase();
+    if (_promoPattern.hasMatch(t)) return [];
+    if (_extraPattern.hasMatch(t)) return [0];
+    final parsed = parseEpisode();
+    if (parsed == null) return [-1];
+    if (parsed.season != null && parsed.season != season) return [-1];
+
+    bool inRange(int low, int high) =>
+        low >= start && (end == null || high <= end);
+
+    if (parsed.seasonRelative) {
+      return inRange(parsed.start, parsed.end)
+          ? [for (var i = parsed.start; i <= parsed.end; i++) i]
+          : [-1];
+    }
+
+    final shiftedLow = parsed.start + offset;
+    final shiftedHigh = parsed.end + offset;
+    if (inRange(shiftedLow, shiftedHigh)) {
+      return [for (var i = shiftedLow; i <= shiftedHigh; i++) i];
+    }
+    // A title explicitly declaring the matching season (e.g. `第二季 - 01`, `Season 2 - 01`)
+    // that falls below `start` under a negative continuous offset is unambiguously 1:1.
+    if (parsed.season != null &&
+        parsed.season == season &&
+        offset < 0 &&
+        shiftedLow < start &&
+        inRange(parsed.start, parsed.end)) {
+      return [for (var i = parsed.start; i <= parsed.end; i++) i];
+    }
+    return [-1];
+  }
+}
+
+/// Purpose: Automatically infer `0` (1:1) offsets for teams whose post-premiere releases use season-relative numbering without a season tag.
+/// Inputs: Release list, local bounds, default binding offset, season ordinal and optional season premiere date.
+/// Returns: Map of `team -> inferredOffset` containing only high-confidence automatic adjustments.
+/// Side effects: None.
+/// Notes: Requires `firstAirDate` and `offset < 0`, ignoring older releases dated more than 7 days before `firstAirDate` so prior-season torrents never pollute a sequel.
+Map<String, int> inferTeamOffsets(
+  Iterable<Release> rows, {
+  required int start,
+  required int? end,
+  required int offset,
+  required int? season,
+  DateTime? firstAirDate,
+}) {
+  if (offset >= 0 || firstAirDate == null) return const {};
+  final cutoff = firstAirDate.toUtc().subtract(const Duration(days: 7));
+  final byTeam = <String, List<ParsedEpisode>>{};
+  for (final r in rows) {
+    final team = r.team.trim();
+    if (team.isEmpty || team == '-') continue;
+    final published = DateTime.tryParse(r.createdAt)?.toUtc();
+    if (published == null || published.isBefore(cutoff)) continue;
+    final parsed = r.parseEpisode();
+    if (parsed == null || parsed.seasonRelative) continue;
+    if (parsed.season != null && parsed.season != season) continue;
+    (byTeam[team] ??= []).add(parsed);
+  }
+  final inferred = <String, int>{};
+  bool inRange(int low, int high) =>
+      low >= start && (end == null || high <= end);
+  for (final entry in byTeam.entries) {
+    final items = entry.value;
+    var shiftedHits = 0;
+    var directHits = 0;
+    for (final p in items) {
+      if (inRange(p.start + offset, p.end + offset)) shiftedHits++;
+      if (inRange(p.start, p.end)) directHits++;
+    }
+    // Only infer 1:1 when the team has post-premiere episodes that completely fail
+    // under the negative offset yet all land cleanly in the local season at 0.
+    if (shiftedHits == 0 && directHits > 0 && directHits == items.length) {
+      inferred[entry.key] = 0;
+    }
+  }
+  return inferred;
 }

@@ -36,18 +36,163 @@ void main() {
     }
     expect(Release({'title': '[15]'}).mapEpisodes(1, 12, offset: -12), [3]);
   });
-  test('only reliable hashes match, no sensitive links in cache', () {
-    final a = Release.normalized(
-      title: 'a',
-      provider: 'moe',
-      providerId: 'abc',
-      infoHash: 'magnet:?xt=urn:btih:${'A' * 32}&tr=private',
-      href: 'https://bangumi.moe/x?token=private',
+  test('mixed continuous and explicit season-relative numbering coexist', () {
+    const cases = {
+      '[桜都字幕组] 冰之城墙 / Koori no Jouheki [14][1080P][简繁内封]': [-1],
+      '[桜都字幕组] 冰之城墙 / Koori no Jouheki [24][1080P][繁体内嵌]': [10],
+      '[SweetSub&LoliHouse] 冰之城墙 / Koori no Jouheki - 25 [WebRip 1080p HEVC-10bit AAC][简繁日内封字幕]':
+          [11],
+      '[SweetSub][冰之城墙][Koori no Jouheki][25][WebRip][1080P][AVC 8bit][简日双语]': [
+        11,
+      ],
+      '冰之城牆「氷の城壁」The Ramparts of Ice S02E11 1080p 日英雙語-多國字幕': [11],
+      '冰之城牆「氷の城壁」The Ramparts of Ice S01E11 1080p': [-1],
+      '冰之城牆「氷の城壁」The Ramparts of Ice S02E11-12 1080p': [11, 12],
+      '冰之城牆「氷の城壁」The Ramparts of Ice S02E25 1080p': [-1],
+      '[Group] 冰之城墙 S02 [25][1080P]': [11],
+      '[沸班亚马制作组] 冰之城墙 第二季 - 01 [NF WebRip 1080p H265]': [1],
+      '[ToonsHub] 冰之城墙 第二季 / The Ramparts of Ice Season 2 - 01 [1080P]': [1],
+      '[某字幕组] 冰之城墙 第二季 [24][1080P]': [10],
+      '[某字幕组] 冰之城墙 第一季 - 01 [1080P]': [-1],
+    };
+    for (final entry in cases.entries) {
+      expect(
+        Release({
+          'title': entry.key,
+        }).mapEpisodes(1, 12, offset: -14, season: 2),
+        entry.value,
+        reason: entry.key,
+      );
+    }
+    // Open-ended seasons (end == null) also map both [25] and S02E11 to 11.
+    expect(
+      Release({
+        'title': 'The Ramparts of Ice S02E11 1080p',
+      }).mapEpisodes(1, null, offset: -14, season: 2),
+      [11],
     );
-    expect(a.hash, '0' * 40);
-    expect(jsonEncode(a.toJson()), isNot(contains('private')));
-    expect(Release({'title': 'b', 'hash': 'bad'}).hash, isNull);
+    expect(
+      Release({
+        'title': 'The Ramparts of Ice S02E11 1080p',
+        'episode': '11',
+      }).mapEpisodes(1, 12, offset: -14, season: 2),
+      [11],
+    );
+    // Missing local season keeps explicit S02E11 reviewable.
+    expect(
+      Release({
+        'title': 'The Ramparts of Ice S02E11 1080p',
+      }).mapEpisodes(1, 12, offset: -14),
+      [-1],
+    );
+    // Raw parse exposes season-relative flag for UI alignment preview.
+    expect(
+      Release({'title': 'The Ramparts of Ice S02E11 1080p'}).parseEpisode(),
+      (start: 11, end: 11, season: 2, seasonRelative: true),
+    );
+    expect(Release({'title': '[桜都字幕组] 冰之城墙 [25][1080P]'}).parseEpisode(), (
+      start: 25,
+      end: 25,
+      season: null,
+      seasonRelative: false,
+    ));
+    // Automatic per-team inference detects post-premiere 1:1 teams without touching S1 releases.
+    final inferred = inferTeamOffsets(
+      [
+        Release.normalized(
+          title: '[桜都字幕组] 冰之城墙 [14][1080P]',
+          provider: 'dmhy',
+          providerId: '1',
+          team: '桜都字幕组',
+          createdAt: '2026-07-06T10:00:00Z',
+        ),
+        Release.normalized(
+          title: '[桜都字幕组] 冰之城墙 [24][1080P]',
+          provider: 'dmhy',
+          providerId: '2',
+          team: '桜都字幕组',
+          createdAt: '2026-12-05T10:00:00Z',
+        ),
+        Release.normalized(
+          title: '[NewSub] 冰之城墙 [01][1080P]',
+          provider: 'dmhy',
+          providerId: '3',
+          team: 'NewSub',
+          createdAt: '2026-10-02T10:00:00Z',
+        ),
+        Release.normalized(
+          title: '[NewSub] 冰之城墙 [02][1080P]',
+          provider: 'dmhy',
+          providerId: '4',
+          team: 'NewSub',
+          createdAt: '2026-10-09T10:00:00Z',
+        ),
+      ],
+      start: 1,
+      end: 12,
+      offset: -14,
+      season: 2,
+      firstAirDate: DateTime.utc(2026, 10, 1),
+    );
+    expect(inferred, {'NewSub': 0});
   });
+  test('title search returns releases without subjectId', () async {
+    final api = GardenClient(
+      MockClient((request) async {
+        expect(request.url.queryParameters['search'], '冰之城墙');
+        expect(request.url.queryParameters['subject'], isNull);
+        return Response.bytes(
+          utf8.encode(
+            '{"status":"OK","pagination":{"page":1,"complete":true},"resources":['
+            '{"title":"[SweetSub][冰之城墙][25][1080P]","subjectId":null},'
+            '{"title":"冰之城牆 S02E11 1080p","subjectId":null},'
+            '{"title":"[桜都字幕组] 冰之城墙 [24][1080P]","subjectId":665390}'
+            ']}',
+          ),
+          200,
+        );
+      }),
+    );
+    final page = await api.fetch('冰之城墙', null);
+    expect(page.items.length, 3);
+    expect(
+      page.items
+          .map((r) => r.mapEpisodes(1, 12, offset: -14, season: 2))
+          .toList(),
+      [
+        [11],
+        [11],
+        [10],
+      ],
+    );
+    api.close();
+  });
+  test(
+    'only reliable hashes match, no sensitive links in cache, magnet target derives safely',
+    () {
+      final a = Release.normalized(
+        title: 'a',
+        provider: 'moe',
+        providerId: 'abc',
+        infoHash: 'magnet:?xt=urn:btih:${'A' * 32}&tr=private',
+        href: 'https://bangumi.moe/x?token=private',
+      );
+      expect(a.hash, '0' * 40);
+      expect(a.magnetUri?.toString(), 'magnet:?xt=urn:btih:${'0' * 40}');
+      expect(jsonEncode(a.toJson()), isNot(contains('private')));
+      final restored = Release(a.toJson());
+      expect(restored.magnetUri?.toString(), 'magnet:?xt=urn:btih:${'0' * 40}');
+      final api = GardenClient(MockClient((_) async => Response('', 200)));
+      final target = api.downloadTarget(restored);
+      expect(target?.kind, ResourceTargetKind.magnet);
+      expect(target?.uri.toString(), 'magnet:?xt=urn:btih:${'0' * 40}');
+      final bad = Release({'title': 'b', 'hash': 'bad'});
+      expect(bad.hash, isNull);
+      expect(bad.magnetUri, isNull);
+      expect(api.downloadTarget(bad), isNull);
+      api.close();
+    },
+  );
   test('older title searches remain candidates and ANi opens a page', () async {
     final api = GardenClient(
       MockClient(
@@ -119,4 +264,59 @@ void main() {
     final api = GardenClient(MockClient((_) async => Response('{}', 200)));
     await expectLater(api.fetch('show', null), throwsFormatException);
   });
+  test(
+    'interactive provider search combines active subjects, archived IDs and keyword summary',
+    () async {
+      var subjectCalls = 0;
+      final api = GardenClient(
+        MockClient((request) async {
+          if (request.url.path == '/subjects') {
+            subjectCalls++;
+            return Response.bytes(
+              utf8.encode(
+                '{"status":"OK","subjects":['
+                '{"id":665390,"name":"冰之城墙 第二季","activedAt":"2026-09-30T16:00:00Z","search":{"include":["氷の城壁 第2期"]}}'
+                ']}',
+              ),
+              200,
+            );
+          }
+          expect(request.url.queryParameters['search'], '冰之城墙');
+          return Response.bytes(
+            utf8.encode(
+              '{"status":"OK","resources":['
+              '{"title":"[SweetSub&LoliHouse] 冰之城墙 / Koori no Jouheki - 25 [1080P]","subjectId":null,"createdAt":"2026-12-11T10:00:00Z"},'
+              '{"title":"[桜都字幕组] 冰之城墙 / Koori no Jouheki [24][1080P]","subjectId":665390,"createdAt":"2026-12-05T10:00:00Z"},'
+              '{"title":"[桜都字幕组] 冰之城墙 / Koori no Jouheki [23][1080P]","subjectId":665390,"createdAt":"2026-11-28T10:00:00Z"},'
+              '{"title":"[桜都字幕组] 冰之城墙 / Koori no Jouheki [14][1080P]","subjectId":535669,"createdAt":"2026-06-28T10:00:00Z"}'
+              ']}',
+            ),
+            200,
+          );
+        }),
+      );
+      final results = await api.search('冰之城墙');
+      expect(results.length, 3);
+      // First entry is keyword search covering untagged releases.
+      expect(results[0].isKeyword, isTrue);
+      expect(results[0].binding, '冰之城墙');
+      expect(results[0].count, 4);
+      expect(results[0].sample, contains('- 25'));
+      // Second entry is active catalog subject 665390 with 2 hits.
+      expect(results[1].isKeyword, isFalse);
+      expect(results[1].binding, '665390');
+      expect(results[1].name, '冰之城墙 第二季');
+      expect(results[1].count, 2);
+      expect(results[1].date, '2026-09-30');
+      // Third entry is archived subject 535669 with cleaned display name.
+      expect(results[2].isKeyword, isFalse);
+      expect(results[2].binding, '535669');
+      expect(results[2].name, '冰之城墙 / Koori no Jouheki');
+      expect(results[2].count, 1);
+      // Repeated search in same session reuses cached /subjects.
+      await api.search('冰之城墙');
+      expect(subjectCalls, 1);
+      api.close();
+    },
+  );
 }
