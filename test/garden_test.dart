@@ -319,4 +319,57 @@ void main() {
       api.close();
     },
   );
+  test(
+    'extractFansubTeam recognizes Chinese, fullwidth, lenticular and ASCII brackets on live and cached rows',
+    () async {
+      expect(
+        extractFansubTeam(
+          '【TSDM字幕组】[学生会也有洞！][03][MP4][WEB-DL][AVC 8bit 1080p AAC][简日双语内嵌]',
+        ),
+        'TSDM字幕组',
+      );
+      expect(extractFansubTeam('[UHA-WINGS][Seitokai][02][1080P]'), 'UHA-WINGS');
+      expect(extractFansubTeam('［喵萌奶茶屋］ 学生会也有洞！ ［03］[1080P]'), '喵萌奶茶屋');
+      expect(extractFansubTeam('〖澄空学园〗 某某动画 [01]'), '澄空学园');
+      expect(extractFansubTeam('〔北宇治字幕组〕 某某动画 [01]'), '北宇治字幕组');
+      expect(
+        extractFansubTeam('  【10月新番】【 TSDM字幕组 】 [学生会也有洞！][03]'),
+        'TSDM字幕组',
+      );
+      expect(extractFansubTeam('[03]'), isNull);
+      expect(extractFansubTeam('【01-12】'), isNull);
+      expect(extractFansubTeam('学生会也有洞！ [03]'), isNull);
+
+      // Cached releases that previously persisted `team: '-'` resolve automatically on reload.
+      final cachedRow = Release({
+        'title': '【TSDM字幕组】[学生会也有洞！][03][MP4][1080P][简日双语内嵌]',
+        'team': '-',
+      });
+      expect(cachedRow.team, 'TSDM字幕组');
+      expect(cachedRow.tags.first, 'TSDM字幕组');
+
+      // Fullwidth brackets also parse episodes cleanly.
+      final fullwidth = Release({'title': '［喵萌奶茶屋］ 学生会也有洞！ ［03］[1080P]'});
+      expect(fullwidth.team, '喵萌奶茶屋');
+      expect(fullwidth.mapEpisodes(1, 12), [3]);
+
+      // GardenClient.fetch resolves Chinese-bracket teams even when API omits or blanks `team`.
+      final api = GardenClient(
+        MockClient((_) async {
+          return Response.bytes(
+            utf8.encode(
+              '{"status":"OK","pagination":{"page":1,"complete":true},"resources":['
+              '{"title":"【TSDM字幕组】[学生会也有洞！][03][1080P]","provider":"dmhy","providerId":"1"},'
+              '{"title":"［幻樱字幕组］[学生会也有洞！][03][1080P]","team":"","provider":"dmhy","providerId":"2"}'
+              ']}',
+            ),
+            200,
+          );
+        }),
+      );
+      final page = await api.fetch('学生会也有洞', null);
+      expect(page.items.map((r) => r.team).toList(), ['TSDM字幕组', '幻樱字幕组']);
+      api.close();
+    },
+  );
 }

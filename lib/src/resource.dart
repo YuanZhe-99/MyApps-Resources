@@ -106,6 +106,47 @@ String? _hash(String input) {
   return n.toRadixString(16).padLeft(40, '0');
 }
 
+final _leadingBracketGroup = RegExp(
+  r'^\s*[\[【［〖〔]\s*([^\[\]【】［］〖〗〔〕]+?)\s*[\]】］〗〕]',
+);
+final _seasonPrefixOnly = RegExp(r'^(?:\d{4}年?)?\d{1,2}月新番$');
+final _nonTeamToken = RegExp(
+  r'^(?:\d+(?:\.\d+)?(?:\s*[-~～–]\s*\d+(?:\.\d+)?)?(?:v\d+)?|(?:480|720|1080|2160)p|4k)$',
+  caseSensitive: false,
+);
+
+/// Purpose: Extract a leading fansub group name from ASCII or CJK brackets in a release title.
+/// Inputs: Raw release title.
+/// Returns: Trimmed fansub team name, or null when no valid leading team tag is present.
+/// Side effects: None.
+/// Notes: Recognizes `[...]`, `【...】`, `［...］`, `〖...〗`, and `〔...〕`; skips pure episode/resolution tags and leading seasonal prefixes such as `【10月新番】`.
+String? extractFansubTeam(String title) {
+  var remaining = title;
+  while (true) {
+    final match = _leadingBracketGroup.firstMatch(remaining);
+    if (match == null) return null;
+    final candidate = match[1]!.trim();
+    if (candidate.isEmpty) return null;
+    if (_seasonPrefixOnly.hasMatch(candidate)) {
+      remaining = remaining.substring(match.end);
+      continue;
+    }
+    if (_nonTeamToken.hasMatch(candidate)) return null;
+    return candidate;
+  }
+}
+
+/// Purpose: Resolve a release's effective fansub team, falling back to leading title brackets when unpopulated.
+/// Inputs: Optional raw team string and release title.
+/// Returns: Non-empty team name, or `'-'` when unknown.
+/// Side effects: None.
+/// Notes: Allows both live fetches and legacy cached rows with `team: '-'` to resolve Chinese-bracket fansub groups immediately.
+String _resolveTeam(String? rawTeam, String title) {
+  final cleaned = rawTeam?.trim() ?? '';
+  if (cleaned.isNotEmpty && cleaned != '-') return cleaned;
+  return extractFansubTeam(title) ?? '-';
+}
+
 class Release {
   final String title, provider, team, href, createdAt, providerId, episode;
   final String sourceBinding;
@@ -116,25 +157,26 @@ class Release {
   /// Inputs: Adapter-provided metadata and optional canonical episode number.
   /// Returns: Release with a validated content identifier.
   /// Side effects: None.
-  /// Notes: Provider IDs can be nonnumeric.
+  /// Notes: Provider IDs can be nonnumeric. Falls back to `extractFansubTeam(title)` when `team` is empty or `'-'`.
   Release.normalized({
     required this.title,
     required this.provider,
     required this.providerId,
-    this.team = '-',
+    String team = '-',
     this.href = '',
     this.createdAt = '',
     this.episode = '',
     this.sourceBinding = '',
     this.size = 0,
     String? infoHash,
-  }) : hash = _hash(infoHash ?? '');
+  }) : team = _resolveTeam(team, title),
+       hash = _hash(infoHash ?? '');
 
   /// Purpose: Project API and cached rows onto safe resource fields.
   /// Inputs: Decoded JSON object.
   /// Returns: Resource metadata.
   /// Side effects: None.
-  /// Notes: Raw magnets and publisher objects are discarded.
+  /// Notes: Raw magnets and publisher objects are discarded; resolves Chinese/ASCII bracket fansub groups when cached `team` is `'-'`.
   Release(Json row)
     : title = row['title'] as String,
       provider = '${row['provider'] ?? ''}',
@@ -143,7 +185,7 @@ class Release {
       href = '${row['href'] ?? ''}',
       size = int.tryParse('${row['size']}') ?? 0,
       hash = _hash('${row['hash']}'),
-      team = '${row['team'] ?? '-'}',
+      team = _resolveTeam(row['team']?.toString(), row['title'] as String),
       episode = '${row['episode'] ?? ''}',
       sourceBinding = '${row['sourceBinding'] ?? ''}';
 
@@ -248,7 +290,7 @@ class Release {
     'SIXTH': 6,
   };
   static final _episodePattern = RegExp(
-    r'(?:S\d{1,2}E|\bEP?\s*|第\s*|[\[【]\s*|\s-\s+)(\d{1,4}(?:\.\d+)?)(?:\s*[-~～–]\s*(\d{1,4}(?:\.\d+)?))?(?:V\d+)?(?:END|完)?(?=\s|[\]】話话集]|$)',
+    r'(?:S\d{1,2}E|\bEP?\s*|第\s*|[\[【［]\s*|\s-\s+)(\d{1,4}(?:\.\d+)?)(?:\s*[-~～–]\s*(\d{1,4}(?:\.\d+)?))?(?:V\d+)?(?:END|完)?(?=\s|[\]】］話话集]|$)',
   );
 
   /// Purpose: Parse an explicit season marker from an uppercased release title.

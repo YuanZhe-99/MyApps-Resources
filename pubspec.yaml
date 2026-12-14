@@ -1,5 +1,5 @@
 name: myapps_resources
-version: 1.1.0
+version: 1.1.1
 dependencies:
   http: ^1.4.0
 dev_dependencies:

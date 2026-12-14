@@ -76,17 +76,25 @@ int? bangumiId(String? url) {
 /// Notes: Falls back to the raw title when cleaning would leave an empty string.
 String _cleanSampleTitle(String title) {
   var t = title.trim();
-  // Strip leading subgroup tag like `[桜都字幕组]` or `【SweetSub】`.
-  t = t.replaceFirst(RegExp(r'^(?:\[[^\]]+\]|【[^】]+】)\s*'), '');
+  // Strip leading subgroup tag like `[桜都字幕组]`, `【SweetSub】`, or `［喵萌奶茶屋］`.
+  t = t.replaceFirst(
+    RegExp(r'^(?:[\[【［〖〔][^\[\]【】［］〖〗〔〕]+[\]】］〗〕]\s*)'),
+    '',
+  );
   // Strip trailing bracketed episode/resolution/language tags and ` - 14 ...`.
   t = t.replaceFirst(
     RegExp(
-      r'(?:\s*-\s*\d{1,4}(?:\.\d+)?\b.*|\s*[\[【]\d{1,4}(?:\.\d+)?[\]】].*)$',
+      r'(?:\s*-\s*\d{1,4}(?:\.\d+)?\b.*|\s*[\[【［]\d{1,4}(?:\.\d+)?[\]】］].*)$',
     ),
     '',
   );
   // Strip any remaining trailing bracket groups like `[1080P][WebRip]`.
-  t = t.replaceFirst(RegExp(r'(?:\s*(?:\[[^\]]+\]|【[^】]+】))+$'), '').trim();
+  t = t
+      .replaceFirst(
+        RegExp(r'(?:\s*[\[【［〖〔][^\[\]【】［］〖〗〔〕]+[\]】］〗〕])+$'),
+        '',
+      )
+      .trim();
   return t.isEmpty ? title.trim() : t;
 }
 
@@ -375,11 +383,7 @@ class GardenClient implements ResourceAdapter {
               team: switch (row['team']) {
                 {'name': String name} => name,
                 String name => name,
-                _ =>
-                  RegExp(
-                        r'^\[([^\]]+)\]',
-                      ).firstMatch(row['title'] as String)?[1] ??
-                      '-',
+                _ => '-',
               },
               episode: switch (row['metadata']) {
                 {'anipar': {'episode': final Object e}} => '$e',
